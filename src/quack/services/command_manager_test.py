@@ -137,3 +137,17 @@ def test_commands_are_refused_once_termination_begins():
     spawn.assert_not_called()
     assert manager.terminating
     CommandManager._instance = None
+
+
+def test_commands_stay_registered_once_terminating_so_shutdown_can_reap_their_groups():
+    CommandManager._instance = None
+    manager = CommandManager.get()
+    command = Mock(spec=Command)
+    manager.register(command)
+
+    manager._terminating = True
+    manager.unregister(command)
+
+    assert manager.terminate_all() == [command]
+    command.terminate.assert_called_once()
+    CommandManager._instance = None

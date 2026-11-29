@@ -29,7 +29,7 @@ from quack.models.base import BaseModel
 from quack.models.command import Command
 from quack.models.dependency import Dependency, DependencyTypeTarget
 from quack.services.command_manager import CommandManager
-from quack.services.workspace import WORKSPACE_WRITE_LOCK
+from quack.services.workspace import WORKSPACE
 from quack.utils.formatter import format_duration
 
 if TYPE_CHECKING:
@@ -87,7 +87,7 @@ class TargetRun:
 
     @contextmanager
     def workspace_write(self, timings: dict[str, float], phase: str) -> Iterator[None]:
-        with WORKSPACE_WRITE_LOCK:
+        with WORKSPACE.write():
             self.raise_if_stopped()
             with _timed(timings, phase):
                 yield
@@ -98,6 +98,7 @@ def _run_concurrently(calls: list[Callable[[], None]]) -> list[BaseException]:
 
     Daemon threads let an interrupted Quack exit without waiting for in-flight downloads, as the sequential version
     did; cache files are written to temporary paths and renamed, so an abandoned download leaves no partial entry.
+    Workspace writes are not abandoned: shutdown drains them through `WORKSPACE.close`.
     """
     futures: list[Future[None]] = []
     for call in calls:

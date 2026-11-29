@@ -1,3 +1,5 @@
+import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -118,3 +120,132 @@ def test_signal_during_a_slow_cache_load_exits_without_waiting_for_it(tmp_path):
 
     assert result.returncode == 130, result.stderr
     assert elapsed < 10
+
+
+def run_quack(
+    tmp_path, targets: list[dict], prelude: str, timeout: float = 30
+) -> tuple[subprocess.CompletedProcess[str], float]:
+    """Run the real CLI entry point on a spec, after `prelude` patches the process to stage a race."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    # The root spec is recognised by its first line; JSON is valid YAML for the rest.
+    (workspace / "quack.yaml").write_text(f"app_name: t\ntargets: {json.dumps(targets)}\n")
+    script = tmp_path / "scenario.py"
+    script.write_text(
+        textwrap.dedent(prelude)
+        + "\nimport sys\nfrom quack.__main__ import main\nsys.argv = ['quack', 't:top']\nmain()\n"
+    )
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path / "home"),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        "QUACK_CACHE": "false",
+    }
+    env.pop("QUACK_CONFIG_FILE", None)
+    start = time.monotonic()
+    result = subprocess.run(
+        [sys.executable, str(script)], cwd=workspace, env=env, capture_output=True, text=True, timeout=timeout
+    )
+    return result, time.monotonic() - start
+
+
+def target(name: str, command: str, deps: tuple[str, ...] = (), outputs: tuple[str, ...] = ()) -> dict:
+    return {
+        "name": f"t:{name}",
+        "description": name,
+        "dependencies": [{"type": "target", "name": f"t:{dep}"} for dep in deps],
+        "outputs": {"paths": list(outputs)},
+        "operations": {"build": {"command": command}},
+    }
+
+
+def test_signal_while_a_worker_spawns_a_dependency_stops_it(tmp_path):
+    """The signal handler cannot see a command a worker has forked but not registered; shutdown must still stop it."""
+    marker = f"31.{uuid.uuid4().int % 10**8}"
+    result, elapsed = run_quack(
+        tmp_path,
+        [target("a", f"sleep {marker}"), target("top", "true", deps=("a",))],
+        """
+        import os, signal, subprocess, time
+        real_popen = subprocess.Popen
+
+        class SignalAfterFork(real_popen):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                # The child exists; the worker yields the GIL before registering it, as Popen's own pipe read can.
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(1)
+
+        subprocess.Popen = SignalAfterFork
+        """,
+    )
+    time.sleep(0.5)
+
+    assert result.returncode == 130, result.stderr
+    assert elapsed < 10
+    assert leftover(f"sleep {marker}") == ""
+
+
+def test_signal_during_a_cache_restore_lets_it_finish_and_starts_no_more(tmp_path):
+    """A worker frozen mid-extraction would leave partial outputs and temporary files in the workspace."""
+    result, elapsed = run_quack(
+        tmp_path,
+        [
+            target("a", "true", outputs=("a",)),
+            target("b", "true", outputs=("b",)),
+            target("top", "true", deps=("a", "b")),
+        ],
+        """
+        import os, shutil, signal, threading, time
+        from pathlib import Path
+        from quack import cache
+        from quack.services.workspace import WORKSPACE
+
+        def restore(path):
+            with WORKSPACE.write():
+                Path(path).mkdir()
+                Path(path, "part1").write_text("1")
+                time.sleep(1.5)
+                Path(path, "part2").write_text("2")
+
+        class RestoringBackend:
+            NAME = "restoring"
+            def __init__(self, config, app_name): pass
+            def exists(self, target): return target.name != "t:top"
+            def load(self, target): restore(next(iter(target.outputs.paths)))
+            def save(self, target): pass
+
+        cache.TargetCacheBackendTypeMap["false"] = RestoringBackend
+        threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+        """,
+    )
+
+    workspace = tmp_path / "workspace"
+    restored = [name for name in ("a", "b") if (workspace / name).exists()]
+    assert result.returncode == 130, result.stderr
+    assert elapsed < 10
+    # The restore in flight completed; the other never started.
+    assert len(restored) == 1
+    assert sorted(p.name for p in (workspace / restored[0]).iterdir()) == ["part1", "part2"]
+
+
+def test_children_that_ignore_sigterm_are_killed_after_the_grace_period(tmp_path):
+    marker = f"32.{uuid.uuid4().int % 10**8}"
+    result, elapsed = run_quack(
+        tmp_path,
+        # The shell exits on SIGTERM, but the background child ignores it, as tsgo does.
+        [target("top", f"(trap '' TERM; exec sleep {marker}) & wait")],
+        """
+        import os, signal, threading
+        import quack.services.shutdown as shutdown
+        shutdown.TERMINATION_GRACE_SECONDS = 1.0
+        threading.Timer(1.0, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+        """,
+    )
+    time.sleep(0.5)
+
+    assert result.returncode == 130, result.stderr
+    assert elapsed < 10
+    assert "已强制结束" in result.stderr
+    assert leftover(f"sleep {marker}") == ""

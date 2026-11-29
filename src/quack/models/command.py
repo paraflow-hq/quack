@@ -20,6 +20,9 @@ class Command(BaseModel):
     variables: dict[str, str] = Field(default_factory=dict)
 
     _process: subprocess.Popen | None = None
+    # The command runs in its own session, so its process group ID equals its PID. Kept separately because children
+    # can outlive the shell that started them, and the group must still be signalled after the shell is reaped.
+    _process_group: int | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -58,6 +61,7 @@ class Command(BaseModel):
                 shell=True,
                 start_new_session=True,
             )
+            self._process_group = self._process.pid
             return self._process
 
         try:
@@ -68,8 +72,31 @@ class Command(BaseModel):
             CommandManager.get().unregister(self)
 
     def terminate(self) -> None:
-        """终止命令执行"""
-        if self._process:
-            # 终止整个进程组（进程可能已经结束，忽略 ProcessLookupError）
+        """Ask the command's whole process group to stop."""
+        self._signal_group(signal.SIGTERM)
+
+    def kill(self) -> None:
+        """Force-stop the command's whole process group, including children that ignore SIGTERM."""
+        self._signal_group(signal.SIGKILL)
+
+    def group_alive(self) -> bool:
+        """Whether any process of the command's group is still running, including children of an exited shell."""
+        if self._process_group is None:
+            return False
+        if self._process is not None:
+            # Reap the shell if it exited; an unreaped zombie still counts as a group member.
+            _ = self._process.poll()
+        try:
+            os.killpg(self._process_group, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            # A member changed credentials (e.g. setuid); it still exists.
+            return True
+        return True
+
+    def _signal_group(self, signum: signal.Signals) -> None:
+        if self._process_group is not None:
+            # The group may already be empty.
             with suppress(ProcessLookupError):
-                os.killpg(os.getpgid(self._process.pid), signal.SIGTERM)
+                os.killpg(self._process_group, signum)
