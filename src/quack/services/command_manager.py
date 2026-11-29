@@ -96,12 +96,17 @@ class CommandManager:
                 self._active_commands.remove(command)
 
     def request_termination(self, exit_code: int) -> None:
-        """Signal-handler entry point: stop every command and exit, without taking locks or logging."""
+        """Signal-handler entry point: stop every command and exit, without taking locks or logging.
+
+        The first signal asks commands to stop (SIGTERM); a second one, as from pressing Ctrl+C twice, force-stops
+        them (SIGKILL) before exiting at once.
+        """
+        force = self._terminating
         self._terminating = True
         # Copying a list is atomic under the GIL, so no lock is needed for the snapshot.
         for command in self._active_commands[:]:
             try:
-                command.terminate()
+                command.kill() if force else command.terminate()
             except Exception as error:
                 os.write(2, f"终止命令时出错: {error}\n".encode())
         if self._main_thread_spawning:
@@ -112,12 +117,12 @@ class CommandManager:
     def terminate_all(self) -> list[Command]:
         """Refuse new commands, send SIGTERM to every active one and return them.
 
-        Waits for a command another thread is spawning, so it must not run inside a signal handler.
+        Waits for a command another thread is spawning, so it must not run inside a signal handler. The commands stay
+        registered, so a second signal during shutdown can still force-stop them.
         """
         self._terminating = True
         with self._lock:
             commands = self._active_commands[:]
-            self._active_commands.clear()
         for cmd in commands:
             try:
                 cmd.terminate()

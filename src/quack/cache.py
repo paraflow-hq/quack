@@ -117,8 +117,8 @@ class TargetCacheBackendTypeLocal:
         archive_path = self.get_archive_path(target)
         logger.debug(f"正在保存缓存到本地路径 {archive_path}...")
 
-        # Reading outputs under the write lock keeps a concurrent restore's temporary files out of the archive.
-        with WORKSPACE.write():
+        # Reading outputs while no write runs keeps a concurrent restore's temporary files out of the archive.
+        with WORKSPACE.read():
             Archiver.archive(target.outputs.paths, archive_path)
         size = os.path.getsize(archive_path)
         logger.info(f"已生成 Target {target.name} 的缓存（大小：{format_size(size)}）")

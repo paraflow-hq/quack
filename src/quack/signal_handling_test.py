@@ -249,3 +249,43 @@ def test_children_that_ignore_sigterm_are_killed_after_the_grace_period(tmp_path
     assert elapsed < 10
     assert "已强制结束" in result.stderr
     assert leftover(f"sleep {marker}") == ""
+
+
+def test_a_nested_quack_stops_its_own_commands_before_the_outer_one_gives_up(tmp_path):
+    """The inner Quack starts commands in their own sessions, beyond the outer Quack's process-group kill."""
+    marker = f"33.{uuid.uuid4().int % 10**8}"
+    result, elapsed = run_quack(
+        tmp_path,
+        [
+            target("inner", f"(trap '' TERM; exec sleep {marker}) & wait"),
+            target("top", f"{sys.executable} -m quack t:inner"),
+        ],
+        """
+        import os, signal, threading
+        threading.Timer(2.0, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+        """,
+    )
+    time.sleep(0.5)
+
+    assert result.returncode == 130, result.stderr
+    assert elapsed < 15
+    assert leftover(f"sleep {marker}") == ""
+
+
+def test_a_second_signal_force_stops_commands_at_once(tmp_path):
+    marker = f"34.{uuid.uuid4().int % 10**8}"
+    result, elapsed = run_quack(
+        tmp_path,
+        [target("top", f"(trap '' TERM; exec sleep {marker}) & wait")],
+        """
+        import os, signal, threading
+        threading.Timer(1.0, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+        threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+        """,
+    )
+    time.sleep(0.5)
+
+    assert result.returncode == 130, result.stderr
+    # Well before the 5-second grace period would have ended.
+    assert elapsed < 4
+    assert leftover(f"sleep {marker}") == ""

@@ -20,7 +20,7 @@ from quack.cli import execute_script, execute_target
 from quack.config import Config, LogLevel
 from quack.models.target import TargetExecutionMode
 from quack.services.command_manager import CommandManager
-from quack.services.shutdown import shutdown_after_signal
+from quack.services.shutdown import export_nesting_depth, shutdown_after_signal
 from quack.spec import Spec
 from quack.utils.ci_environment import CIEnvironment
 
@@ -204,6 +204,7 @@ def _main() -> None:
     if args.jobs is not None:
         config.jobs = args.jobs
     config.setup_runtime()
+    export_nesting_depth()
 
     log_level = args.log_level or config.log_level.value
     _ = logger.remove()
