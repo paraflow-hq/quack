@@ -160,9 +160,25 @@ def target(name: str, command: str, deps: tuple[str, ...] = (), outputs: tuple[s
     }
 
 
-def test_signal_while_a_worker_spawns_a_dependency_stops_it(tmp_path):
+@pytest.fixture
+def marker():
+    """A unique `sleep` duration that identifies a test's processes, killed afterwards even if the test fails."""
+    value = f"31.{uuid.uuid4().int % 10**8}"
+    yield value
+    subprocess.run(["pkill", "-KILL", "-f", f"sleep {value}"], check=False)
+
+
+# A child that ignores SIGTERM (as tsgo does) in a command whose shell does not; the command signals Quack once the
+# child is ready, so the signal never arrives before Quack installs its handlers.
+def stubborn_child(marker: str, signal_quack: str) -> str:
+    return (
+        f"(trap '' TERM; touch ready; exec sleep {marker}) & "
+        f"while [ ! -e ready ]; do sleep 0.01; done; {signal_quack}; wait"
+    )
+
+
+def test_signal_while_a_worker_spawns_a_dependency_stops_it(tmp_path, marker):
     """The signal handler cannot see a command a worker has forked but not registered; shutdown must still stop it."""
-    marker = f"31.{uuid.uuid4().int % 10**8}"
     result, elapsed = run_quack(
         tmp_path,
         [target("a", f"sleep {marker}"), target("top", "true", deps=("a",))],
@@ -187,7 +203,36 @@ def test_signal_while_a_worker_spawns_a_dependency_stops_it(tmp_path):
     assert leftover(f"sleep {marker}") == ""
 
 
-def test_signal_during_a_cache_restore_lets_it_finish_and_starts_no_more(tmp_path):
+RESTORING_BACKEND = """
+import os, signal, time
+from pathlib import Path
+from quack import cache
+from quack.services.workspace import WORKSPACE
+
+signalled = []
+
+def restore(path):
+    with WORKSPACE.write():
+        Path(path).mkdir()
+        Path(path, "part1").write_text("1")
+        if not signalled:
+            signalled.append(True)
+            os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(1)
+        Path(path, "part2").write_text("2")
+
+class RestoringBackend:
+    NAME = "restoring"
+    def __init__(self, config, app_name): pass
+    def exists(self, target): return target.name in CACHED
+    def load(self, target): restore(next(iter(target.outputs.paths)))
+    def save(self, target): pass
+
+cache.TargetCacheBackendTypeMap["false"] = RestoringBackend
+"""
+
+
+def test_signal_during_a_dependency_restore_lets_it_finish_and_starts_no_more(tmp_path):
     """A worker frozen mid-extraction would leave partial outputs and temporary files in the workspace."""
     result, elapsed = run_quack(
         tmp_path,
@@ -196,29 +241,7 @@ def test_signal_during_a_cache_restore_lets_it_finish_and_starts_no_more(tmp_pat
             target("b", "true", outputs=("b",)),
             target("top", "true", deps=("a", "b")),
         ],
-        """
-        import os, shutil, signal, threading, time
-        from pathlib import Path
-        from quack import cache
-        from quack.services.workspace import WORKSPACE
-
-        def restore(path):
-            with WORKSPACE.write():
-                Path(path).mkdir()
-                Path(path, "part1").write_text("1")
-                time.sleep(1.5)
-                Path(path, "part2").write_text("2")
-
-        class RestoringBackend:
-            NAME = "restoring"
-            def __init__(self, config, app_name): pass
-            def exists(self, target): return target.name != "t:top"
-            def load(self, target): restore(next(iter(target.outputs.paths)))
-            def save(self, target): pass
-
-        cache.TargetCacheBackendTypeMap["false"] = RestoringBackend
-        threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
-        """,
+        'CACHED = {"t:a", "t:b"}\n' + RESTORING_BACKEND,
     )
 
     workspace = tmp_path / "workspace"
@@ -230,17 +253,23 @@ def test_signal_during_a_cache_restore_lets_it_finish_and_starts_no_more(tmp_pat
     assert sorted(p.name for p in (workspace / restored[0]).iterdir()) == ["part1", "part2"]
 
 
-def test_children_that_ignore_sigterm_are_killed_after_the_grace_period(tmp_path):
-    marker = f"32.{uuid.uuid4().int % 10**8}"
+def test_signal_during_the_requested_targets_own_restore_lets_it_finish(tmp_path):
+    result, elapsed = run_quack(
+        tmp_path, [target("top", "true", outputs=("top",))], 'CACHED = {"t:top"}\n' + RESTORING_BACKEND
+    )
+
+    assert result.returncode == 130, result.stderr
+    assert elapsed < 10
+    assert sorted(p.name for p in (tmp_path / "workspace/top").iterdir()) == ["part1", "part2"]
+
+
+def test_children_that_ignore_sigterm_are_killed_after_the_grace_period(tmp_path, marker):
     result, elapsed = run_quack(
         tmp_path,
-        # The shell exits on SIGTERM, but the background child ignores it, as tsgo does.
-        [target("top", f"(trap '' TERM; exec sleep {marker}) & wait")],
+        [target("top", stubborn_child(marker, "kill -INT $PPID"))],
         """
-        import os, signal, threading
         import quack.services.shutdown as shutdown
         shutdown.TERMINATION_GRACE_SECONDS = 1.0
-        threading.Timer(1.0, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
         """,
     )
     time.sleep(0.5)
@@ -251,19 +280,15 @@ def test_children_that_ignore_sigterm_are_killed_after_the_grace_period(tmp_path
     assert leftover(f"sleep {marker}") == ""
 
 
-def test_a_nested_quack_stops_its_own_commands_before_the_outer_one_gives_up(tmp_path):
+def test_a_nested_quack_stops_its_own_commands_before_the_outer_one_gives_up(tmp_path, marker):
     """The inner Quack starts commands in their own sessions, beyond the outer Quack's process-group kill."""
-    marker = f"33.{uuid.uuid4().int % 10**8}"
     result, elapsed = run_quack(
         tmp_path,
         [
-            target("inner", f"(trap '' TERM; exec sleep {marker}) & wait"),
-            target("top", f"{sys.executable} -m quack t:inner"),
+            target("inner", stubborn_child(marker, "kill -INT $OUTER_QUACK")),
+            target("top", f"OUTER_QUACK=$PPID {sys.executable} -m quack t:inner"),
         ],
-        """
-        import os, signal, threading
-        threading.Timer(2.0, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
-        """,
+        "",
     )
     time.sleep(0.5)
 
@@ -272,17 +297,10 @@ def test_a_nested_quack_stops_its_own_commands_before_the_outer_one_gives_up(tmp
     assert leftover(f"sleep {marker}") == ""
 
 
-def test_a_second_signal_force_stops_commands_at_once(tmp_path):
-    marker = f"34.{uuid.uuid4().int % 10**8}"
-    result, elapsed = run_quack(
-        tmp_path,
-        [target("top", f"(trap '' TERM; exec sleep {marker}) & wait")],
-        """
-        import os, signal, threading
-        threading.Timer(1.0, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
-        threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
-        """,
-    )
+def test_a_second_signal_force_stops_commands_at_once(tmp_path, marker):
+    # The whole command ignores SIGTERM, so it lives to send the second signal.
+    command = "trap '' TERM; " + stubborn_child(marker, "kill -INT $PPID; sleep 0.3; kill -INT $PPID")
+    result, elapsed = run_quack(tmp_path, [target("top", command)], "")
     time.sleep(0.5)
 
     assert result.returncode == 130, result.stderr

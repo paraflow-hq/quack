@@ -93,7 +93,7 @@ class TargetRun:
                 yield
 
 
-def _run_concurrently(calls: list[Callable[[], None]]) -> list[BaseException]:
+def run_concurrently(calls: list[Callable[[], None]]) -> list[BaseException]:
     """Run calls on daemon threads and return their errors in submission order.
 
     Daemon threads let an interrupted Quack exit without waiting for in-flight downloads, as the sequential version
@@ -183,7 +183,7 @@ class Target(BaseModel):
         self, config: Config, app_name: str, cache_backend: type[TargetCacheBackendType], run: TargetRun
     ) -> None:
         targets = [dep.target for dep in self.dependencies if isinstance(dep, DependencyTypeTarget)]
-        errors = _run_concurrently(
+        errors = run_concurrently(
             [partial(target.execute_once, config, app_name, cache_backend, run) for target in targets]
         )
         primary = [error for error in errors if not isinstance(error, (RunAbortedError, CommandTerminatedError))]

@@ -7,6 +7,7 @@ import time
 
 from loguru import logger
 
+from quack.consts import NESTING_DEPTH_VARIABLE
 from quack.services.command_manager import CommandManager
 from quack.services.workspace import WORKSPACE
 
@@ -19,7 +20,6 @@ _POLL_SECONDS = 0.05
 # A build may run Quack again, and that inner Quack starts its commands in their own sessions, out of reach of the
 # outer Quack's process-group kill. Each nesting level therefore gets a shorter grace period than its parent, so the
 # inner Quack force-stops its own commands before the outer one force-stops it.
-NESTING_DEPTH_VARIABLE = "QUACK_NESTING_DEPTH"
 NESTED_GRACE_STEP_SECONDS = 1.0
 _MIN_GRACE_SECONDS = 1.0
 

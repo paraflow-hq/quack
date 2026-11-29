@@ -28,9 +28,11 @@ class WorkspaceAccess:
     def write(self) -> Iterator[None]:
         """Write into the workspace; shutdown waits for it to finish."""
         with self._lock:
-            self._raise_if_closed()
+            # Marked before the check: close() sets the flag and then waits, so it either sees this write or the
+            # write sees the flag.
             self._no_write_in_progress.clear()
             try:
+                self._raise_if_closed()
                 yield
             finally:
                 self._no_write_in_progress.set()

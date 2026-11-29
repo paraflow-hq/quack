@@ -253,12 +253,13 @@ class TargetCacheBackendTypeCloud:
         with TemporaryDirectory() as staging:
             archive = str(Path(staging) / "archive.tar.zst")
             self.cloud_client.download(self._commit_archive_path(index), archive)
-            Archiver.extract(
-                archive,
-                outputs=target.outputs.paths,
-                expected_checksum=index.file_checksum,
-                limits=self._config.cache_limits,
-            )
+            with WORKSPACE.write():
+                Archiver.extract(
+                    archive,
+                    outputs=target.outputs.paths,
+                    expected_checksum=index.file_checksum,
+                    limits=self._config.cache_limits,
+                )
 
     def exists(self, target: Target) -> bool:
         result = self.cloud_client.read_with_modified_time(self.get_metadata_path(target))

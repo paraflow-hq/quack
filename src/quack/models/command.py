@@ -84,19 +84,43 @@ class Command(BaseModel):
         if self._process_group is None:
             return False
         if self._process is not None:
-            # Reap the shell if it exited; an unreaped zombie still counts as a group member.
+            # Reap the shell if it exited.
             _ = self._process.poll()
-        try:
-            os.killpg(self._process_group, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            # A member changed credentials (e.g. setuid); it still exists.
-            return True
-        return True
+        return _group_has_running_members(self._process_group)
 
     def _signal_group(self, signum: signal.Signals) -> None:
         if self._process_group is not None:
             # The group may already be empty.
             with suppress(ProcessLookupError):
                 os.killpg(self._process_group, signum)
+
+
+def _group_has_running_members(process_group: int) -> bool:
+    """Whether the group has a member that is not a zombie.
+
+    Orphaned members become zombies until their new parent reaps them, which never happens when nothing reaps
+    orphans (Quack as a container's PID 1, or a container whose PID 1 is `tail`). On Linux the process table shows
+    their state; elsewhere signal 0 is the best available check and counts zombies as members.
+    """
+    proc = Path("/proc")
+    if not proc.is_dir():
+        try:
+            os.killpg(process_group, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            # The process exited while being listed.
+            continue
+        # Fields after the parenthesised command name: state, parent PID, process group.
+        fields = stat[stat.rindex(")") + 2 :].split()
+        if int(fields[2]) == process_group and fields[0] not in ("Z", "X"):
+            return True
+    return False
