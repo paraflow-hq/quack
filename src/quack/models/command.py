@@ -10,6 +10,7 @@ from typing import Any
 from loguru import logger
 from pydantic import Field, computed_field, field_validator, model_validator
 
+from quack.exceptions import CommandTerminatedError
 from quack.models.base import BaseModel
 
 
@@ -65,8 +66,12 @@ class Command(BaseModel):
             return self._process
 
         try:
-            returncode = CommandManager.get().start(self, spawn).wait()
+            manager = CommandManager.get()
+            returncode = manager.start(self, spawn).wait()
             if returncode != 0:
+                if manager.terminating:
+                    # Stopped by Quack's own shutdown, not a build failure; callers must not report it as one.
+                    raise CommandTerminatedError(f"Command stopped by shutdown: {command}")
                 raise subprocess.CalledProcessError(returncode, command)
         finally:
             CommandManager.get().unregister(self)
@@ -79,14 +84,14 @@ class Command(BaseModel):
         """Force-stop the command's whole process group, including children that ignore SIGTERM."""
         self._signal_group(signal.SIGKILL)
 
-    def group_alive(self) -> bool:
-        """Whether any process of the command's group is still running, including children of an exited shell."""
-        if self._process_group is None:
-            return False
+    @property
+    def process_group(self) -> int | None:
+        return self._process_group
+
+    def reap(self) -> None:
+        """Reap the shell if it exited, so it no longer counts as a member of its group."""
         if self._process is not None:
-            # Reap the shell if it exited.
             _ = self._process.poll()
-        return _group_has_running_members(self._process_group)
 
     def _signal_group(self, signum: signal.Signals) -> None:
         if self._process_group is not None:
@@ -95,22 +100,17 @@ class Command(BaseModel):
                 os.killpg(self._process_group, signum)
 
 
-def _group_has_running_members(process_group: int) -> bool:
-    """Whether the group has a member that is not a zombie.
+def running_process_groups(groups: set[int]) -> set[int]:
+    """Return the groups that still have a member that is not a zombie.
 
     Orphaned members become zombies until their new parent reaps them, which never happens when nothing reaps
     orphans (Quack as a container's PID 1, or a container whose PID 1 is `tail`). On Linux the process table shows
-    their state; elsewhere signal 0 is the best available check and counts zombies as members.
+    their state, read once for all groups; elsewhere signal 0 is the best available check and counts zombies.
     """
     proc = Path("/proc")
     if not proc.is_dir():
-        try:
-            os.killpg(process_group, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        return True
+        return {group for group in groups if _signal_zero_reaches(group)}
+    running: set[int] = set()
     for entry in proc.iterdir():
         if not entry.name.isdigit():
             continue
@@ -121,6 +121,17 @@ def _group_has_running_members(process_group: int) -> bool:
             continue
         # Fields after the parenthesised command name: state, parent PID, process group.
         fields = stat[stat.rindex(")") + 2 :].split()
-        if int(fields[2]) == process_group and fields[0] not in ("Z", "X"):
-            return True
-    return False
+        group = int(fields[2])
+        if group in groups and fields[0] not in ("Z", "X"):
+            running.add(group)
+    return running
+
+
+def _signal_zero_reaches(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True

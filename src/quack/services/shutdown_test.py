@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from quack.exceptions import CommandTerminatedError
-from quack.models.command import _group_has_running_members
+from quack.models.command import running_process_groups
 from quack.services import shutdown
 from quack.services.workspace import WorkspaceAccess
 
@@ -82,12 +82,12 @@ def test_close_racing_a_starting_write_waits_for_it_or_stops_it():
 def test_a_group_of_only_zombies_counts_as_stopped():
     process = subprocess.Popen(["true"], start_new_session=True)
     deadline = time.monotonic() + 5
-    while _group_has_running_members(process.pid) and time.monotonic() < deadline:
+    while running_process_groups({process.pid}) and time.monotonic() < deadline:
         time.sleep(0.01)
     try:
         # Exited but not yet reaped: signal 0 still reaches the group, yet nothing in it is running.
         os.killpg(process.pid, 0)
-        assert not _group_has_running_members(process.pid)
+        assert running_process_groups({process.pid}) == set()
     finally:
         process.wait()
 
@@ -95,7 +95,7 @@ def test_a_group_of_only_zombies_counts_as_stopped():
 def test_a_running_group_counts_as_running():
     process = subprocess.Popen(["sleep", "5"], start_new_session=True)
     try:
-        assert _group_has_running_members(process.pid)
+        assert running_process_groups({process.pid}) == {process.pid}
     finally:
         process.kill()
         process.wait()

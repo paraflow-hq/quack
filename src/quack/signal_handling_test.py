@@ -276,7 +276,9 @@ def test_children_that_ignore_sigterm_are_killed_after_the_grace_period(tmp_path
 
     assert result.returncode == 130, result.stderr
     assert elapsed < 10
-    assert "已强制结束" in result.stderr
+    assert "已发送 SIGKILL" in result.stderr
+    # A command stopped by the shutdown is not a build failure.
+    assert "执行失败" not in result.stderr
     assert leftover(f"sleep {marker}") == ""
 
 

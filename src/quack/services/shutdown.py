@@ -8,6 +8,7 @@ import time
 from loguru import logger
 
 from quack.consts import NESTING_DEPTH_VARIABLE
+from quack.models.command import running_process_groups
 from quack.services.command_manager import CommandManager
 from quack.services.workspace import WORKSPACE
 
@@ -56,13 +57,22 @@ def shutdown_after_signal() -> None:
     commands = manager.terminate_all() if manager is not None else []
     drained = WORKSPACE.close(timeout=_remaining(deadline))
 
-    while any(command.group_alive() for command in commands) and _remaining(deadline) > 0:
+    groups = {group for command in commands if (group := command.process_group) is not None}
+
+    def running() -> set[int]:
+        for command in commands:
+            command.reap()
+        return running_process_groups(groups)
+
+    while running() and _remaining(deadline) > 0:
         time.sleep(_POLL_SECONDS)
-    survivors = [command for command in commands if command.group_alive()]
-    for command in survivors:
+    survivors = running()
+    # Every group gets SIGKILL, not only those seen running: the process table may not show every member (another
+    # PID namespace, or /proc mounted with hidepid), and signalling an empty group is a no-op.
+    for command in commands:
         command.kill()
     if survivors:
-        logger.warning(f"{len(survivors)} 个命令未在 {grace:g} 秒内响应 SIGTERM，已强制结束")
+        logger.warning(f"{len(survivors)} 个命令未在 {grace:g} 秒内响应 SIGTERM，已发送 SIGKILL")
 
     if not drained:
         drained = WORKSPACE.close(timeout=KILL_WAIT_SECONDS)
